@@ -27,6 +27,7 @@ import { readJsonState, writeJsonState } from "./lib/statefile.mjs";
 import { loadReported, saveReported, filterUnreported, markReported } from "./lib/reported.mjs";
 import { classify, effectiveRank } from "./lib/classify.mjs";
 import { loadPendingState, savePending, addPending, prunePending, listPending, toRenderable, expireOverdue } from "./lib/pending.mjs";
+import { acquireLock } from "./lib/lock.mjs";
 
 const DUMP_FILE = path.join(STATE_DIR, "inbox-dump.json");
 const INBOX_META = path.join(STATE_DIR, "inbox-meta.json");
@@ -98,6 +99,11 @@ const readAttemptMs = () => {
 };
 const markAttempt = (d) => writeJsonState(attemptFile, { at: d.toISOString() }, { keep: 5 });
 const CATCH_UP_DEDUPE_MS = 15 * 60 * 1000;
+
+// 发送意图：发信**之前**先落盘，发成功之后才删掉。
+// 这样「发出去了但还没记账就被杀」的情况下次能看见残留，而不是当成没发过再发一封。
+// 看见残留 = 结果不明，默认停发等人工确认（--force-send 才继续）。
+const SEND_INTENT_FILE = path.join(STATE_DIR, "send-pending.json");
 
 // ---------- 日报编号快照（2026-11-21 用户提出）----------
 // 回信里的「删去待办1、2、3」指的是**那封日报里的位次**。以前只能靠解析回信引文来还原，
@@ -185,6 +191,47 @@ function markProblem(reason) {
 
 async function main() {
   const now = new Date();
+
+  // ---------- 跨进程锁（2026-11-29）----------
+  // 定时 / 登录补跑 / 手动双击 可能同时进来，都在「读 .state → 改 → 写回」，
+  // 没有锁时后写的那次会整块覆盖前一次（也会出现同一天两封日报）。
+  // 空跑和 fixture 不碰真状态，不加锁。
+  let releaseLock = () => {};
+  if (!DRY_RUN && !FIXTURE) {
+    const got = acquireLock(STATE_DIR, { log });
+    if (!got) {
+      log("另一个实例正在跑，本次直接退出（不重复处理、不发信）。");
+      return;
+    }
+    releaseLock = got;
+    process.on("exit", () => releaseLock());
+    log(`已持锁（pid ${process.pid}）。`);
+  }
+
+  // ---------- 发送意图残留（2026-11-29）----------
+  // 上次发信前写了意图、却没能删掉 = 可能已经发出去了但没记账。
+  // 默认不自动重发：宁可今天不发，也不要同一天发两封。人工确认后用 --force-send 再跑。
+  if (fs.existsSync(SEND_INTENT_FILE)) {
+    let rec = null;
+    try { rec = JSON.parse(fs.readFileSync(SEND_INTENT_FILE, "utf8")); } catch { /* 坏文件也按"结果不明"处理 */ }
+    const ageMs = rec?.at ? now.getTime() - Date.parse(rec.at) : Infinity;
+    if (DRY_RUN) {
+      log(`（空跑）发现发送意图残留（${rec?.date || "?"}｜${rec?.subject || "?"}）—— 正式运行时会停下来等人工确认。`);
+    } else if (!Number.isFinite(ageMs) || ageMs < 24 * 3600 * 1000) {
+      if (!has("--force-send")) {
+        log(`⚠️ 发现未清除的发送意图（${rec?.date || "?"}｜${rec?.subject || "?"}）—— 上次可能已经发出去了。`);
+        log("   本次不自动重发。请先去 Outlook 的「已发送邮件」确认；确认没发出去，再运行：");
+        log("   node main-outlook.mjs --force-send");
+        markProblem("上次发送结果不明，已暂停自动发送，等待人工确认");
+        releaseLock();
+        return;
+      }
+      log("⚠️ 发现发送意图残留，但带了 --force-send：继续发送。");
+    } else {
+      try { fs.renameSync(SEND_INTENT_FILE, SEND_INTENT_FILE + ".old"); } catch { /* 挪不动就算了 */ }
+      log("发送意图残留已超过 24 小时，归档为 .old 后继续。");
+    }
+  }
 
   // ---------- 登录补跑的门禁（2026-10-27）----------
   // 以前登录触发器无条件跑一遍，于是「19:22 登录发一封、20:00 再发一封」——
@@ -615,7 +662,15 @@ async function main() {
         });
         pendingList = res.pending ?? pendingList;
         dismissedList = res.dismissed ?? dismissedList;
-        if (WRITE_STATE) { saveProcessed([...processed, ...fresh.map((m) => m.id)]); if (!PENDING_LOAD_ERROR) savePending(pendingList, dismissedList); }
+        if (WRITE_STATE) {
+          // 只有**真的处理成功**的指令邮件才算已处理；解析失败/没操作的留着下次重试，
+          // 否则一次模型抽风或 429 就把用户那条指令永久吞掉（2026-11-29 审计发现）。
+          const badIds = new Set(res.failedIds || []);
+          const okIds = fresh.filter((m) => !badIds.has(m.id)).map((m) => m.id);
+          saveProcessed([...processed, ...okIds]);
+          if (badIds.size) log(`待办指令：${badIds.size} 封没解析出操作，未记为已处理（下次运行会重试）`);
+          if (!PENDING_LOAD_ERROR) savePending(pendingList, dismissedList);
+        }
         else log("dry-run：不记录「已处理的指令邮件」，也不写台账/清单。");
         commandSection = { mails: fresh.length, applied: res.applied, failed: res.failed };
         if (todaysWatch.length) log(`待办指令：今天有 ${todaysWatch.length} 封「值得一看」可被升级为红标（回信说"这封改成红标"即可）`);
@@ -722,6 +777,21 @@ async function main() {
     }
     // 主邮箱非空才传 -From：用那个账户发；为空则不传，交给 Outlook 默认发件账户。
     if (MAIN_MAILBOX) log(`发件账户: ${MAIN_MAILBOX}`);
+    // 发送意图先落盘（发成功才删）：崩溃在"发出去了但还没记账"之间时，
+    // 下次运行能看见这条残留、停下来等人工确认，而不是当成没发过再发一封。
+    try {
+      fs.writeFileSync(SEND_INTENT_FILE, JSON.stringify({
+        at: new Date().toISOString(),
+        date: hkDate(),
+        to: TO,
+        subject: digest.subject,
+        archive: path.basename(htmlPath),
+        mailCount: messages.length,
+        pid: process.pid,
+      }, null, 2), "utf8");
+    } catch (e) {
+      log(`⚠️ 写发送意图失败（不影响本次发送）：${e.message}`);
+    }
     const st = runBridge(["-Send", "-To", TO, "-Subject", digest.subject, "-HtmlFile", htmlPath],
       { from: MAIN_MAILBOX });
     if (st !== 0) {
@@ -744,6 +814,8 @@ async function main() {
       process.exit(3);
     }
     log(`已通过 Outlook 发送日报到 ${TO} | 主题: ${digest.subject}`);
+    // 真发出去了才清掉发送意图；这一行之后即使崩溃，也不会再被判成"可能没发"
+    try { fs.unlinkSync(SEND_INTENT_FILE); } catch { /* 本来就没有 */ }
     // 报过的邮件**每次正式发送成功之后**才记（不能只记准点那次，见上面 RECORD 的注释）：
     //   · 非准点那次报过的邮件若不入账，20:00 准点那次就会把它们完整重列一遍（2026-10-14 实测）；
     //   · 必须**发成功之后**才记：发送失败时窗口起点不推进、下次要重报，
@@ -768,6 +840,7 @@ async function main() {
     clearProblem();
     clearFailureNotice({ log });          // 成功了就清掉桌面上的旧失败提醒
   }
+  releaseLock();
   log("完成。");
 }
 
