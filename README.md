@@ -218,6 +218,7 @@ node main-outlook.mjs --no-translate            # 完全不外发邮件内容（
 node main-outlook.mjs --pending-days 60         # 重要提醒最多保留多少天（默认 30）
 node main-outlook.mjs --undated-days 30         # 没有截止日的待办保留多少天（默认 15）
 node main-outlook.mjs --no-dedupe               # 强制重报（忽略"已报告过"名单）
+node main-outlook.mjs --force-send              # 上次发送结果不明、确认没发出去后再发
 ```
 
 | 开关 / Flag | 中文 | English |
@@ -228,6 +229,14 @@ node main-outlook.mjs --no-dedupe               # 强制重报（忽略"已报�
 | `--no-action-summary` | 不生成「要做什么」 | Skip the action summary |
 | `--no-carry-over` | 不把往日重要邮件带出来 | Don't carry past action mail forward |
 | `--no-command-mails` | 本次不处理指令邮件 | Ignore command e-mails this run |
+| `--force-send` | 忽略「上次发送结果不明」的暂停，继续发 | Ignore the unresolved-send guard and send anyway |
+
+### 发送结果不明时（`.state/send-pending.json`）· Unresolved send
+
+发信**之前**会先写一个意图文件，发成功才删掉。如果进程恰好死在「已经发出去、还没记账」这一刻，
+下次运行会看到这条残留并**主动停发**，日志与 `logs\OUTLOOK_PROBLEM.txt` 会提示你先去 Outlook 的
+「已发送邮件」确认：确实没发出去，再运行 `node main-outlook.mjs --force-send`；超过 24 小时的残留
+会自动归档成 `.old` 并放行（避免永久卡死）。取舍是**宁可当天不发，也不要同一天发两封**。
 
 退出码：`0` 成功 · `2` Outlook 未配置好 · `3` 其他失败。**English** — Exit codes: 0 OK, 2 Outlook
 unusable, 3 other failure.
@@ -319,7 +328,8 @@ tenants, while COM needs nobody's approval.
 | `lib\classify.mjs` · `lib\rank.mjs` | 本地兜底规则 / 把"哪封重要"交给 LLM |
 | `lib\window.mjs` | 统计窗口：标准化到 20:00 + 不漏邮件 |
 | `lib\todos.mjs` · `lib\pending.mjs` | 待办台账（归并去重、日期校验、过期归档）/「重要提醒」清单 |
-| `lib\commands.mjs` | 待办指令邮件解析（白名单 / 去引用 / 回执识别） |
+| `lib\commands.mjs` | 待办指令邮件解析（白名单 / 去引用 / 回执识别；解析失败的指令不会记成"已处理"，下次重试） |
+| `lib\lock.mjs` | 跨进程运行锁：同一时刻只允许一个实例改 `.state`（定时 / 补跑 / 手动双击撞车时不会互相覆盖） |
 | `lib\statefile.mjs` · `lib\reported.mjs` | 写前备份 + 原子写 / 已报告名单（窗口重叠不重复刷屏；**每次发送成功都记**，白天那次报过的晚上不再重列） |
 | `lib\translate.mjs` · `lib\digest.mjs` | 翻译 + 行动摘要（带缓存与降级）/ 日报渲染（HTML + Markdown） |
 | `install-task.ps1` | 注册 / 卸载计划任务 |
@@ -338,14 +348,16 @@ tenants, while COM needs nobody's approval.
   *English: backups before every write, for real reasons.*
 - **`.cmd` 必须纯 ASCII、`.ps1` 必须带 UTF-8 BOM**：有测试守卫，因为两者都真实炸过。
   *English: encoding rules are test-guarded.*
+- **发送结果不明就停发**：发信前先落"发送意图"，成功才删；残留说明可能已发出，默认停发等人工确认
+  （`--force-send` 放行）。宁可当天不发，也不要同一天发两封。*English: unresolved send stops, never doubles.*
 
 ## 测试 · Tests
 
 ```powershell
-node test\run.mjs      # 224 项，全离线，不读 Outlook、不发信
+node test\run.mjs      # 258 项，全离线，不读 Outlook、不发信
 ```
 
-**English** — 145 checks, fully offline: no Outlook access, no mail sent.
+**English** — 258 checks, fully offline: no Outlook access, no mail sent.
 
 ## 许可 · License
 
