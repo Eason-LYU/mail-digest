@@ -230,6 +230,14 @@ node main-outlook.mjs --force-send              # 上次发送结果不明、确
 | `--no-carry-over` | 不把往日重要邮件带出来 | Don't carry past action mail forward |
 | `--no-command-mails` | 本次不处理指令邮件 | Ignore command e-mails this run |
 | `--force-send` | 忽略「上次发送结果不明」的暂停，继续发 | Ignore the unresolved-send guard and send anyway |
+| `--scheduled` | 计划任务专用：今天已发过就不再发（启动器自动加） | Task-scheduler only: skip if today's digest was already sent |
+
+### 同一天不会发两封 · One digest per day
+
+20:00 机器没开机时，**两套机制都会去补这一天**：登录补跑任务（`--catch-up`）在登录后 5 分钟发一封，
+日常任务又因为开着 `StartWhenAvailable` 把错过的 20:00 补跑一次。2026-12-08 / 12-09 就是这样各发了两封。
+现在日常任务的启动器带 `--scheduled`：只要今天已经成功发过，这次只记一行日志就退出。
+手动运行（`立即运行计划任务.cmd`）不带这个标记，仍然可以随时重跑。
 
 ### 发送结果不明时（`.state/send-pending.json`）· Unresolved send
 

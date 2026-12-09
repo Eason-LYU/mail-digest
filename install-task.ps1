@@ -70,7 +70,10 @@ for %%F in ("$logFile") do if %%~zF GTR 5242880 move /y "%%~F" "%%~F.1" >nul 2>&
 function Build-Inner([string]$extraArgs) {
   "cd /d `"$root`" && `"$rotator`" && `"$node`" main-outlook.mjs$extraArgs >> `"$logFile`" 2>&1"
 }
-$inner = Build-Inner ""
+# 2026-12-09：日常任务带 --scheduled。它开着 StartWhenAvailable，Windows 会把错过的 20:00
+# 补跑一次；而登录补跑任务也会补同一天 —— 两者叠在一起就是同一天两封日报（12-08 / 12-09 实测）。
+# 带了这个标记后，main 只在"今天还没发过"时才发，补跑重复触发不会多发。
+$inner = Build-Inner " --scheduled"
 $innerCatch = Build-Inner " --catch-up"
 
 function New-Vbs([string]$path, [string]$cmdLine) {

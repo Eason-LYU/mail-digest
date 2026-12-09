@@ -21,7 +21,7 @@ import { loadLedger, saveLedger, mergeItems, openItems } from "./lib/todos.mjs";
 import { restMessages, buildCompactItems } from "./lib/threads.mjs";
 import { notifyFailure, clearFailureNotice } from "./lib/notify.mjs";
 import { rankMessages } from "./lib/rank.mjs";
-import { computeSince, nextWindowStart, shouldRetryEmptyRead, shouldRecheckAfterSync, shouldHoldWindow, staleVerdict, shouldCatchUp } from "./lib/window.mjs";
+import { computeSince, nextWindowStart, shouldRetryEmptyRead, shouldRecheckAfterSync, shouldHoldWindow, staleVerdict, shouldCatchUp, shouldSkipScheduledDuplicate } from "./lib/window.mjs";
 import { processCommandMails, loadProcessed, saveProcessed, isInboxMail, splitByFolder, pickCommandMails, parseDigestTodoIndex } from "./lib/commands.mjs";
 import { readJsonState, writeJsonState } from "./lib/statefile.mjs";
 import { loadReported, saveReported, filterUnreported, markReported } from "./lib/reported.mjs";
@@ -47,6 +47,11 @@ const WRITE_STATE = !DRY_RUN || has("--allow-write");
 // 登录补跑模式：由 MailDigest-Catchup 任务在登录后带 --catch-up 调起。
 // 只补"最近一个 20:00 之后还没成功发过"的那种，其余情况静默退出 —— 见 lib\window.mjs 的 shouldCatchUp。
 const CATCH_UP = has("--catch-up");
+// 计划任务模式：由 run-hidden.vbs 带 --scheduled 调起（20:00 的日常任务）。
+// 2026-12-09 重复发信事故：20:00 机器没开机 → 登录后补跑任务先发了一封（21:56），
+// 紧接着 Daily 任务的 StartWhenAvailable 又把"错过的一次"补跑一遍（21:58），于是同一天两封。
+// 带了这个标记的任务触发运行，只要今天已经成功发过就不再发（手动运行不带，仍可随意重跑）。
+const SCHEDULED = has("--scheduled");
 // --hours 显式给出时优先使用它（便于补跑/演示）；否则用"上次运行到现在"，
 // 这也是每天 20:00 的行为：只报上次之后的新邮件。
 const HOURS_EXPLICIT = argv.includes("--hours");
@@ -223,8 +228,9 @@ async function main() {
         log("   本次不自动重发。请先去 Outlook 的「已发送邮件」确认；确认没发出去，再运行：");
         log("   node main-outlook.mjs --force-send");
         markProblem("上次发送结果不明，已暂停自动发送，等待人工确认");
-        releaseLock();
-        return;
+        // 必须用非零退出码：任务计划把 0 当成「跑完了」，否则停发这件事在系统层面
+        // 看起来和成功发了一封毫无区别（2026-11-30 Astra 审计指出）。
+        process.exit(5);
       }
       log("⚠️ 发现发送意图残留，但带了 --force-send：继续发送。");
     } else {
@@ -254,6 +260,19 @@ async function main() {
   }
   // 正常开跑：先记下"这次跑过"，补跑任务据此防重（不论本次最终成功与否）
   if (!DRY_RUN) markAttempt(now);
+
+  // ---------- 同一天不因"补跑"再发一封（2026-12-09）----------
+  // 20:00 机器没开机时，两套机制都会去补这一天：
+  //   ① 登录补跑任务（--catch-up）在登录后 5 分钟发一封；
+  //   ② Daily 任务开着 StartWhenAvailable，Windows 一有空就把错过的 20:00 再补跑一次。
+  // 12-08 与 12-09 都是这样各发了两封（21:56 + 21:58）。判定逻辑在 lib/window.mjs。
+  {
+    const sentAt = readState().lastRunAt || null;
+    if (shouldSkipScheduledDuplicate({ lastRunAt: sentAt, now, scheduled: SCHEDULED, force: has("--no-dedupe") || has("--force-send") })) {
+      log(`今天已经发过日报（${sentAt}），本次是计划任务的补跑触发，跳过发送（要强制再发请加 --no-dedupe）。`);
+      return;
+    }
+  }
 
   let messages = [];
   // 本次读到的**全部**邮件：收件箱 + 附加文件夹（「重要 / 垃圾邮件」…，由桥接层 -ExtraFolders 一并导出）。
@@ -407,7 +426,10 @@ async function main() {
       }
       // 必须带上 account：第一次 dump 和二次重读都传了，漏传这次会退回 Outlook 默认存储，
       // 「缓存有没有同步完」的整套判断就落在了另一个邮箱的数据上。
-      runBridge(["-Dump", DUMP_FILE, "-Hours", String(hours), "-Max", String(MAX)], { account: MAIN_MAILBOX });
+      // 退出码必须查：桥接失败时 DUMP_FILE 还是**上一轮留下的旧文件**，
+      // 照读等于把旧数据当成本轮结果发出去（2026-11-30 Astra 审计）。
+      const dumpSt = runBridge(["-Dump", DUMP_FILE, "-Hours", String(hours), "-Max", String(MAX)], { account: MAIN_MAILBOX });
+      if (dumpSt !== 0) throw new Error(`重读 Outlook 导出失败（桥接退出码 ${dumpSt}），本次不发送，也不推进窗口`);
       takeMails(readDump());
       let meta1 = readInboxMeta();
       log(`重读完成：这次取到 ${allMails.length} 封邮件（收件箱 ${messages.length} 封；最新：${meta1?.newestSeen || "无"}）`);
@@ -424,7 +446,8 @@ async function main() {
           const waitSec = Number(process.env.MAIL_SYNC_RECHECK_SECONDS || 20);
           log(`ℹ️ 强制收信只用了 ${Math.round((syncElapsedMs || 0) / 1000)} 秒、缓存却毫无变化，像是空转 —— 等 ${waitSec} 秒后重读一次`);
           Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.max(0, waitSec) * 1000);
-          runBridge(["-Dump", DUMP_FILE, "-Hours", String(hours), "-Max", String(MAX)], { account: MAIN_MAILBOX });
+          const dump2 = runBridge(["-Dump", DUMP_FILE, "-Hours", String(hours), "-Max", String(MAX)], { account: MAIN_MAILBOX });
+          if (dump2 !== 0) throw new Error(`二次重读导出失败（桥接退出码 ${dump2}），本次不发送，也不推进窗口`);
           takeMails(readDump());
           meta1 = readInboxMeta();
           rechecked = true;
@@ -637,6 +660,8 @@ async function main() {
 
   // 处理待办指令邮件（幂等：已处理过的 id 跳过，重跑不会重复执行）
   let commandSection = null;
+  // 本轮处理成功的指令邮件 id：**等台账落盘之后**才写进 processed（见下面的提交点）
+  let pendingProcessedList = [];
   if (commandMails.length && !has("--no-command-mails")) {
     const processed = loadProcessed();
     const fresh = commandMails.filter((m) => m.id && !processed.includes(m.id));
@@ -667,7 +692,10 @@ async function main() {
           // 否则一次模型抽风或 429 就把用户那条指令永久吞掉（2026-11-29 审计发现）。
           const badIds = new Set(res.failedIds || []);
           const okIds = fresh.filter((m) => !badIds.has(m.id)).map((m) => m.id);
-          saveProcessed([...processed, ...okIds]);
+          // 但「签收」必须等台账落盘之后再做（2026-11-30 Astra 审计）：先写 processed
+          // 再写 pending/ledger，若后者失败，用户这条指令就永远查不回来了。
+          // 这里只暂存，真正的 saveProcessed 挪到 saveLedger 成功之后。
+          pendingProcessedList = [...processed, ...okIds];
           if (badIds.size) log(`待办指令：${badIds.size} 封没解析出操作，未记为已处理（下次运行会重试）`);
           if (!PENDING_LOAD_ERROR) savePending(pendingList, dismissedList);
         }
@@ -716,6 +744,16 @@ async function main() {
     if (WRITE_STATE && !ledger._loadError) saveLedger(ledger);
     else if (ledger._loadError) log("台账文件读取异常，本次跳过保存（避免用一份不完整的台账覆盖真数据）。");
     else log("dry-run：不写入台账（上面的台账变化只是预览，真实台账未被改动）。");
+    // 台账真的落盘之后，才把本轮处理成功的指令邮件「签收」掉。
+    // 顺序反了的话（先签收、后落盘），一旦落盘失败，用户那条指令就再也不会被处理了。
+    if (WRITE_STATE && pendingProcessedList.length) {
+      if (ledger._loadError) {
+        log("⚠️ 台账异常，本次不签收指令邮件 —— 下次运行会重新处理它们。");
+      } else {
+        saveProcessed(pendingProcessedList);
+        pendingProcessedList = [];
+      }
+    }
     todoSection = { shown, total, hidden, added: ledAdded, updated: ledUpdated };
     // 发出去的日报里"第 N 条是谁"必须留底，回信按编号下指令时就查这份快照
     if (WRITE_STATE) saveDigestIndex(hkDate(), shown);
@@ -766,6 +804,9 @@ async function main() {
   // 想恢复"安静"行为：--no-send-empty
   const SEND_EMPTY = !has("--no-send-empty");
   const pendingTodos = todoSection?.total || 0;
+  // 这一轮是否真的发出了信：发送意图要等报账与窗口都落盘后才删，
+  // 所以用一个标志把「已发」这件事带过发送分支（2026-11-30 Astra 审计）。
+  let sentThisRun = false;
   if (DRY_RUN) {
     log(FIXTURE ? "dry-run：跳过发送。" : "dry-run：已跳过发送，仅本地存档。");
   } else if (!shouldSend({ totalMails: digest.stats.total, pendingTodos, force: SEND_EMPTY })) {
@@ -790,7 +831,11 @@ async function main() {
         pid: process.pid,
       }, null, 2), "utf8");
     } catch (e) {
-      log(`⚠️ 写发送意图失败（不影响本次发送）：${e.message}`);
+      // 意图写不下去就别发：发了之后若崩在记账前，下次没法判断「到底发没发」，
+      // 那正是这条防护要防的事（2026-11-30 Astra 审计指出）。
+      log(`X 写发送意图失败，本次不发送：${e.message}`);
+      markProblem("无法写入发送意图，已跳过发送（避免结果不明导致重复发信）");
+      process.exit(4);
     }
     const st = runBridge(["-Send", "-To", TO, "-Subject", digest.subject, "-HtmlFile", htmlPath],
       { from: MAIN_MAILBOX });
@@ -814,8 +859,9 @@ async function main() {
       process.exit(3);
     }
     log(`已通过 Outlook 发送日报到 ${TO} | 主题: ${digest.subject}`);
-    // 真发出去了才清掉发送意图；这一行之后即使崩溃，也不会再被判成"可能没发"
-    try { fs.unlinkSync(SEND_INTENT_FILE); } catch { /* 本来就没有 */ }
+    // 不在这里删意图：要等 markReported 与窗口状态都落盘之后再删。
+    // 否则崩在这两者之前，下次既看不到意图、也看不到报账 → 直接重发一遍。
+    sentThisRun = true;
     // 报过的邮件**每次正式发送成功之后**才记（不能只记准点那次，见上面 RECORD 的注释）：
     //   · 非准点那次报过的邮件若不入账，20:00 准点那次就会把它们完整重列一遍（2026-10-14 实测）；
     //   · 必须**发成功之后**才记：发送失败时窗口起点不推进、下次要重报，
@@ -839,6 +885,11 @@ async function main() {
     });
     clearProblem();
     clearFailureNotice({ log });          // 成功了就清掉桌面上的旧失败提醒
+    // 窗口与报账都已落盘，这时才允许删发送意图；到这里崩的概率窗口最小。
+    if (sentThisRun) {
+      try { fs.unlinkSync(SEND_INTENT_FILE); } catch { /* 已经没有 */ }
+      log("发送意图已清除（信已发出、账已记上）。");
+    }
   }
   releaseLock();
   log("完成。");

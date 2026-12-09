@@ -11,7 +11,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { buildDigest } from "../lib/digest.mjs";
 import { ROOT } from "../lib/config.mjs";
-import { computeSince, nextWindowStart, standardWindowStart, shouldRetryEmptyRead, shouldRecheckAfterSync, shouldHoldWindow, staleVerdict, shouldCatchUp } from "../lib/window.mjs";
+import { computeSince, nextWindowStart, standardWindowStart, shouldRetryEmptyRead, shouldRecheckAfterSync, shouldHoldWindow, staleVerdict, shouldCatchUp, shouldSkipScheduledDuplicate } from "../lib/window.mjs";
 
 const HK = (s) => new Date(s);
 const iso = (d) => d.toISOString();
@@ -482,4 +482,32 @@ test("结构守卫：桥接层要报出'本地几封 / 服务器几封'，主流
   assert.match(main, /contentGap: Number\(m\?\.contentGap \|\| 0\)/, "staleArgs 必须把差值带进判断");
   assert.match(main, /contentGap: Number\(meta1\?\.contentGap \|\| 0\)/, "staleVerdict 也要拿到差值");
   assert.match(main, /cache-incomplete/, "报警措辞要有这一档");
+});
+// ---------- 2026-12-09：计划任务补跑不得重复发 ----------
+test("shouldSkipScheduledDuplicate：今天已发过 → 计划任务补跑要跳过", () => {
+  const now = new Date("2026-12-09T21:58:00+08:00");
+  assert.equal(shouldSkipScheduledDuplicate({
+    lastRunAt: "2026-12-09T13:56:37.973Z", now, scheduled: true,
+  }), true, "21:56 发过，21:58 的补跑必须跳过");
+});
+
+test("shouldSkipScheduledDuplicate：这几种情况必须照常发", () => {
+  const now = new Date("2026-12-09T21:58:00+08:00");
+  // 手动运行（不带 --scheduled）不拦
+  assert.equal(shouldSkipScheduledDuplicate({ lastRunAt: "2026-12-09T13:56:00Z", now, scheduled: false }), false);
+  // 昨天发的 → 今天该发
+  assert.equal(shouldSkipScheduledDuplicate({ lastRunAt: "2026-12-08T12:00:00Z", now, scheduled: true }), false);
+  // 从没发过 → 该发
+  assert.equal(shouldSkipScheduledDuplicate({ lastRunAt: null, now, scheduled: true }), false);
+  // 状态坏了（读不出时间）→ 不拦
+  assert.equal(shouldSkipScheduledDuplicate({ lastRunAt: "not-a-date", now, scheduled: true }), false);
+  // 用户显式强制 → 不拦
+  assert.equal(shouldSkipScheduledDuplicate({ lastRunAt: "2026-12-09T13:56:00Z", now, scheduled: true, force: true }), false);
+});
+
+test("结构守卫：日常任务的启动器必须带 --scheduled，main 必须调用去重判定", () => {
+  const install = fs.readFileSync(path.join(ROOT, "install-task.ps1"), "utf8");
+  assert.match(install, /Build-Inner " --scheduled"/, "Daily 任务的命令行要带 --scheduled");
+  const main = fs.readFileSync(path.join(ROOT, "main-outlook.mjs"), "utf8");
+  assert.match(main, /shouldSkipScheduledDuplicate\(/, "main 要用这个判定拦住重复补发");
 });
