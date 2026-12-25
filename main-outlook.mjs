@@ -27,6 +27,7 @@ import { readJsonState, writeJsonState } from "./lib/statefile.mjs";
 import { loadReported, saveReported, filterUnreported, markReported } from "./lib/reported.mjs";
 import { classify, effectiveRank } from "./lib/classify.mjs";
 import { loadPendingState, savePending, addPending, prunePending, listPending, toRenderable, expireOverdue } from "./lib/pending.mjs";
+import { readInbox, recordRun } from "./lib/runs.mjs";
 import { acquireLock } from "./lib/lock.mjs";
 
 const DUMP_FILE = path.join(STATE_DIR, "inbox-dump.json");
@@ -200,16 +201,24 @@ async function main() {
   // ---------- 跨进程锁（2026-11-29）----------
   // 定时 / 登录补跑 / 手动双击 可能同时进来，都在「读 .state → 改 → 写回」，
   // 没有锁时后写的那次会整块覆盖前一次（也会出现同一天两封日报）。
-  // 空跑和 fixture 不碰真状态，不加锁。
+  // 实际读取也共用导出文件。仅纯只读 fixture 免锁。
   let releaseLock = () => {};
-  if (!DRY_RUN && !FIXTURE) {
+  if (WRITE_STATE || !FIXTURE) {
     const got = acquireLock(STATE_DIR, { log });
     if (!got) {
       log("另一个实例正在跑，本次直接退出（不重复处理、不发信）。");
       return;
     }
-    releaseLock = got;
-    process.on("exit", () => releaseLock());
+    let outcome = "skipped", count = null;
+    const finish = (code) => {
+      try { if (!DRY_RUN) recordRun(STATE_DIR, now, code ? "exit-"+code : outcome, count, log); }
+      finally { got(); }
+    };
+    process.once("exit", finish);
+    releaseLock = (result,n) => {
+      process.off("exit", finish);
+      outcome=result; count=n; finish(0);
+    };
     log(`已持锁（pid ${process.pid}）。`);
   }
 
@@ -356,8 +365,8 @@ async function main() {
 
     // -ExtraFolders 不传：桥接层的默认值就是「重要,垃圾邮件」——这两处正是规则分流外部来信的地方，
     // 而用户从手机回的指令邮件就是外部来信（详见 outlook-bridge.ps1 里 -ExtraFolders 的注释）。
-    const st2 = runBridge(["-Dump", DUMP_FILE, "-Hours", String(hours), "-Max", String(MAX)],
-      { account: MAIN_MAILBOX });
+    const st2 = await readInbox(runBridge, ["-Dump", DUMP_FILE, "-Hours", String(hours), "-Max", String(MAX)],
+      { account: MAIN_MAILBOX }, log);
     if (st2 !== 0) {
       const msg = `Outlook 读取失败（桥接退出码 ${st2}）`;
       markProblem(msg);
@@ -428,7 +437,7 @@ async function main() {
       // 「缓存有没有同步完」的整套判断就落在了另一个邮箱的数据上。
       // 退出码必须查：桥接失败时 DUMP_FILE 还是**上一轮留下的旧文件**，
       // 照读等于把旧数据当成本轮结果发出去（2026-11-30 Astra 审计）。
-      const dumpSt = runBridge(["-Dump", DUMP_FILE, "-Hours", String(hours), "-Max", String(MAX)], { account: MAIN_MAILBOX });
+      const dumpSt = await readInbox(runBridge, ["-Dump", DUMP_FILE, "-Hours", String(hours), "-Max", String(MAX)], { account: MAIN_MAILBOX }, log);
       if (dumpSt !== 0) throw new Error(`重读 Outlook 导出失败（桥接退出码 ${dumpSt}），本次不发送，也不推进窗口`);
       takeMails(readDump());
       let meta1 = readInboxMeta();
@@ -446,7 +455,7 @@ async function main() {
           const waitSec = Number(process.env.MAIL_SYNC_RECHECK_SECONDS || 20);
           log(`ℹ️ 强制收信只用了 ${Math.round((syncElapsedMs || 0) / 1000)} 秒、缓存却毫无变化，像是空转 —— 等 ${waitSec} 秒后重读一次`);
           Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.max(0, waitSec) * 1000);
-          const dump2 = runBridge(["-Dump", DUMP_FILE, "-Hours", String(hours), "-Max", String(MAX)], { account: MAIN_MAILBOX });
+          const dump2 = await readInbox(runBridge, ["-Dump", DUMP_FILE, "-Hours", String(hours), "-Max", String(MAX)], { account: MAIN_MAILBOX }, log);
           if (dump2 !== 0) throw new Error(`二次重读导出失败（桥接退出码 ${dump2}），本次不发送，也不推进窗口`);
           takeMails(readDump());
           meta1 = readInboxMeta();
@@ -842,7 +851,8 @@ async function main() {
     if (st !== 0) {
       // 退出码 6 = Outlook 没连上 Exchange：邮件根本没送出去（2026-11-13 真实事故：
       // 20:00 那次"发送成功"其实卡在发件箱，用户当晚什么都没收到）。
-      const why = st === 6
+      if (st === 6) fs.unlinkSync(SEND_INTENT_FILE); // guaranteed pre-submit refusal
+      const why = st === 7 ? "提交后无法确认已离开发件箱，保留发送意图，禁止自动重发" : st === 6
         ? "Outlook 没连上 Exchange，日报没送出去（邮件被拦在发送前，不会卡在发件箱）"
         : `通过 Outlook 发送日报失败（桥接退出码 ${st}）`;
       log(`发送失败：${why}`);
@@ -851,7 +861,7 @@ async function main() {
         reason: why,
         hint: st === 6
           ? "打开经典版 Outlook，等左下角显示「已连接」后重跑：node main-outlook.mjs"
-          : "日报已生成在 digests 目录，可手动转发；同时确认经典版 Outlook 能正常发信",
+          : "先核对已发送邮件及发件箱，结果不明时请勿重发",
         context: { "本地存档": htmlPath, "详细日志": "logs\\task.log" },
         seconds: NOTIFY_SECONDS,
         log,
@@ -891,7 +901,7 @@ async function main() {
       log("发送意图已清除（信已发出、账已记上）。");
     }
   }
-  releaseLock();
+  releaseLock(sentThisRun ? "sent" : "skipped",digest.stats.total);
   log("完成。");
 }
 

@@ -50,6 +50,11 @@ if (has("--list")) {
   process.exit(0);
 }
 
+import { acquireLock } from "../lib/lock.mjs";
+const release = acquireLock(STATE_DIR);
+if (!release) throw Error("台账正在使用，请稍后重试");
+process.once("exit",release);
+
 if (val("--done", null)) {
   const ledger = useFile();
   const ref = val("--done");

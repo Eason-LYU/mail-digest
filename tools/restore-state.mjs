@@ -54,6 +54,11 @@ const backups = show();
 
 if (has("--list") || !backups.length) process.exit(0);
 
+import { acquireLock } from "../lib/lock.mjs";
+const release = acquireLock(STATE_DIR);
+if (!release) throw Error("台账正在使用，请稍后重试");
+process.once("exit",release);
+
 if (val("--restore", null)) {
   const n = Number(val("--restore"));
   const b = backups[n - 1];

@@ -23,6 +23,7 @@ const baseLedger = () => ({
 
 test("默认白名单就是日报收件人（用环境变量覆盖时跳过）", () => {
   if (process.env.MAIL_COMMAND_FROM) return;      // 被环境变量覆盖，这条不适用
+  if (!DIGEST_TO) { assert.deepEqual(COMMAND_FROM, []); return; }
   assert.ok(COMMAND_FROM.includes(DIGEST_TO.toLowerCase()), "应包含日报收件人");
   assert.ok(COMMAND_FROM.every((a) => a === a.toLowerCase()), "白名单应统一小写，避免大小写漏判");
 });
@@ -702,7 +703,7 @@ test("processCommandMails：回信自动销掉红标时，必须记进 dismissed
 // 「缓存有没有同步完」的整套判断就落在了另一个邮箱的数据上。
 test("结构守卫：main-outlook 里每一次 -Dump 都必须传 account", () => {
   const src = fs.readFileSync(path.join(ROOT, "main-outlook.mjs"), "utf8");
-  const dumpCalls = src.match(/runBridge\(\["-Dump"[\s\S]{0,160}?\}\)/g) || [];
+  const dumpCalls = src.match(/(?:runBridge\(|readInbox\(runBridge, )\["-Dump"[\s\S]{0,160}?\}(?:, log)?\)/g) || [];
   assert.ok(dumpCalls.length >= 3, `只找到 ${dumpCalls.length} 次 -Dump 调用，测试本身失效了`);
   for (const c of dumpCalls) {
     assert.ok(c.includes("account: MAIN_MAILBOX"), `-Dump 调用漏传 account：${c.slice(0, 100)}`);

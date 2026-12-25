@@ -396,3 +396,8 @@ translation, but not the "what to do" action summary. Re-run `setup.cmd` any tim
 `run-now.cmd` (the production path now), `check-outlook.cmd` (diagnose the channel), `manage-todos.cmd`
 (edit the ledger by hand), `restore-ledger.cmd` (restore from backup), `install-task.cmd` (daily task at
 `dailyHour`, default 20:00; `-Time 07:30`, `-Uninstall`). Full table above. MIT licensed.
+
+## 运行记录与恢复
+
+日报、待办修改和台账还原共用运行锁。最近 100 次正式任务记录在本机 .state/run-history.json。
+Outlook 导出暂不可用时重试一次。发送前连接失败可稍后重跑。提交后发件箱不可读或仍有同名邮件时会保留发送意图，请先核对已发送邮件与发件箱，避免重复发送。

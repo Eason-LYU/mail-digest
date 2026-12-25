@@ -105,17 +105,23 @@ if (!WRITE) {
   process.exit(0);
 }
 
+import { acquireLock } from "../lib/lock.mjs";
+import { STATE_DIR } from "../lib/config.mjs";
+import { writeJsonState } from "../lib/statefile.mjs";
+const release = acquireLock(STATE_DIR);
+if (!release) throw Error("台账正在使用");
+process.once("exit",release);
 let existing = { version: 1, items: [] };
 try {
   const raw = fs.readFileSync(TARGET, "utf8");
   existing = JSON.parse(raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw);
-  if (!Array.isArray(existing.items)) existing.items = [];
-} catch { /* 没有或坏了就用空的 */ }
+  if (!Array.isArray(existing.items)) throw Error("台账格式无效");
+} catch (e) { if (e.code !== "ENOENT") throw e; }
 
 const have = new Set(existing.items.map((i) => `${i.title}`));
 const merged = [...existing.items];
 for (const it of items) if (!have.has(it.title)) merged.push(it);
 
 fs.mkdirSync(path.dirname(TARGET), { recursive: true });
-fs.writeFileSync(TARGET, JSON.stringify({ ...existing, items: merged }, null, 2), "utf8");
+writeJsonState(TARGET, { ...existing, items: merged });
 console.log(`已写回 ${TARGET}：原有 ${existing.items.length} 条 → 现在 ${merged.length} 条。`);

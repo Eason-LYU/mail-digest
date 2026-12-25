@@ -518,6 +518,18 @@ if ($Send) {
     # 2026-11-16 补：光"确认"还不够 —— 补跑常常是登录后立刻跑的，Outlook 刚被拉起来、
     # 还没连上（mode=400），于是被当场拒发、当天没日报。改成**先等一会儿再判**：
     # 轮询到 600/700/800 就发，等满 MAIL_SEND_CONNECT_SECONDS（默认 180 秒）还没连上才放弃。
+    if ($From -and $null -eq $script:SendAcct) { Fail 6 "指定发件账户不存在，取消发送" }
+    $senderAccount = $script:SendAcct
+    if ($null -eq $senderAccount) { $senderAccount = $ns.Accounts.Item(1) }
+    if ($null -eq $senderAccount) { Fail 6 "无法确认发送账户" }
+    $exchange = ([int]$senderAccount.AccountType -eq 0)
+    function Test-SendReady {
+      try {
+        if ($ns.Offline) { return $false }
+        if (-not $exchange) { return $true }
+        return ([int]$ns.ExchangeConnectionMode -in @(600,700,800))
+      } catch { return $false }
+    }
     $sendWait = 180
     try { if ($env:MAIL_SEND_CONNECT_SECONDS) { $sendWait = [int]$env:MAIL_SEND_CONNECT_SECONDS } } catch { }
     $waited = 0
@@ -525,7 +537,7 @@ if ($Send) {
     while ($true) {
       try { $connMode = [int]$ns.ExchangeConnectionMode } catch { $connMode = 0 }
       # 0 = olNoExchange（IMAP 这类账户本就不走 Exchange）→ 不用等
-      if ($connMode -eq 0 -or $connMode -ge 600) { break }
+      if (Test-SendReady) { break }
       if ($waited -ge $sendWait) { break }
       if ($waited -eq 0) {
         Write-Output "SENDWAIT|Outlook 还没连上 Exchange（mode=$connMode），最多等 $sendWait 秒…"
@@ -534,7 +546,7 @@ if ($Send) {
       $waited += 3
     }
     if ($waited -gt 0) { Write-Output "SENDWAIT|等了 ${waited}s，最终 mode=$connMode" }
-    if ($connMode -in @(100, 200, 300, 400)) {
+    if (-not (Test-SendReady)) {
       Fail 6 "Outlook 没连上 Exchange（等了 ${waited}s，mode=$connMode），邮件只会卡在发件箱，已取消发送"
     }
     $mail = $ol.CreateItem(0)     # 0 = olMailItem
@@ -544,6 +556,7 @@ if ($Send) {
     $mail.To = $To
     $mail.Subject = $Subject
     $mail.HTMLBody = $html
+    if (-not (Test-SendReady)) { Fail 6 "提交前连接已中断" }
     $mail.Send()
     # Send() 只是"交给发件箱"。冷启动的 Outlook 可能要十几秒才真正提交出去，
     # 所以这里**轮询**（默认 30 秒）：只有确实还压在发件箱才算失败。
@@ -559,7 +572,7 @@ if ($Send) {
       $hit = $false
       $readable = $true
       try {
-        foreach ($it in $ns.GetDefaultFolder(4).Items) {
+        foreach ($it in $senderAccount.DeliveryStore.GetDefaultFolder(4).Items) {
           if ([string]$it.Subject -eq [string]$Subject) { $hit = $true; break }
         }
       } catch { $readable = $false }
@@ -567,15 +580,14 @@ if ($Send) {
         # 2026-11-18 事故：这里原来直接 break，但 $stillQueued 可能已被上一轮置成 true，
         # 于是"读不到发件箱"被误判成"邮件还压在发件箱"——实际邮件早就发出去了：
         # 用户收到了一封、补跑又补发一封、桌面弹了两次失败。读不到 ≠ 没发出去。
-        Write-Output "SENTCHECK|读不到发件箱（Outlook 可能刚退出），无法复核；按已提交处理"
-        $stillQueued = $false
-        break
+        if ($elapsed -ge $outboxWait) { Fail 7 "发件箱不可读，提交结果未知" }
+        continue
       }
       if (-not $hit) { $stillQueued = $false; break }   # 已经离开发件箱 = 真发出去了
       $stillQueued = $true
       if ($elapsed -ge $outboxWait) { break }
     }
-    if ($stillQueued) { Fail 6 "邮件发出后 ${elapsed}s 仍留在发件箱（Exchange 未连接），没有真正送达" }
+    if ($stillQueued) { Fail 7 "邮件发出后 ${elapsed}s 仍留在发件箱（Exchange 未连接），没有真正送达" }
     Write-Output "SENT|$To|$Subject"
     exit 0
   } catch {
